@@ -36,7 +36,7 @@ jobs:
           cd raftbench
           go build -o raftbench .
 
-      - name: Smoke: LAN cluster elects and fails over
+      - name: "Smoke: LAN cluster elects and fails over"
         run: |
           cd raftbench
           timeout 45 ./raftbench run --nodes 5 --preset lan \
