@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -33,13 +34,16 @@ type timeoutController struct {
 	termBump    time.Time
 	instability float64
 	rlPolicy    *rlPolicy
+	lastRLArm   int
+	lastRLEl    time.Duration
 }
 
 func newTimeoutController(cfg controllerConfig, initialTerm uint64, rl *rlPolicy) *timeoutController {
 	return &timeoutController{
-		cfg:      cfg,
-		lastTerm: initialTerm,
-		rlPolicy: rl,
+		cfg:       cfg,
+		lastTerm:  initialTerm,
+		rlPolicy:  rl,
+		lastRLArm: -1,
 	}
 }
 
@@ -86,12 +90,16 @@ func (c *timeoutController) compute(
 			0.0,
 			recent,
 		}
-		elMs, serr := c.rlPolicy.SampleTimeout(feats, rng)
-		if serr != nil {
-			return 0, 0, true, serr
+		arm, aerr := c.rlPolicy.armIndex(feats)
+		if aerr != nil {
+			return 0, 0, true, aerr
 		}
-		el := time.Duration(elMs * float64(time.Millisecond))
-		el = clampDuration(el, c.cfg.timeoutMin, c.cfg.timeoutMax)
+		if arm != c.lastRLArm || c.lastRLEl == 0 {
+			elMs := c.rlPolicy.SampleTimeoutArm(arm, rng)
+			c.lastRLArm = arm
+			c.lastRLEl = time.Duration(elMs * float64(time.Millisecond))
+		}
+		el := clampDuration(c.lastRLEl, c.cfg.timeoutMin, c.cfg.timeoutMax)
 		el = enforceLeaseElectionFloor(el, c.cfg.lease, c.cfg.timeoutMax)
 		hb := el / 4
 		hb = enforceHeartbeatBounds(hb, c.cfg.lease, 10*time.Millisecond, c.cfg.timeoutMax, el)
@@ -183,6 +191,10 @@ func runNode(args []string) {
 	}
 	if *timeoutMin <= 0 || *timeoutMax < *timeoutMin {
 		fmt.Fprintln(os.Stderr, "node requires 0 < -timeout-min <= -timeout-max")
+		os.Exit(2)
+	}
+	if *heartbeatHeadroom <= 0 || *electionHeadroom <= 0 || *backoff < 0 {
+		fmt.Fprintln(os.Stderr, "node requires positive -hb-headroom/-el-headroom and non-negative -backoff")
 		os.Exit(2)
 	}
 	if *policyPath != "" && !*adaptive {
@@ -288,19 +300,35 @@ func runNode(args []string) {
 			go func() {
 				ticker := time.NewTicker(150 * time.Millisecond)
 				defer ticker.Stop()
+				seenOK := map[string]bool{}
+				var seenMu sync.Mutex
 				for {
+					var wg sync.WaitGroup
 					for _, p := range peers {
 						if p.id == *id {
 							continue
 						}
-						d, qerr := probeRTT(p.addr, 500*time.Millisecond)
-						if qerr == nil {
-							tracker.add(d)
-							lossTrack.add(true)
-						} else {
-							lossTrack.add(false)
-						}
+						wg.Add(1)
+						go func(peer peerAddr) {
+							defer wg.Done()
+							d, qerr := probeRTT(peer.addr, 1500*time.Millisecond)
+							if qerr == nil {
+								tracker.add(d)
+								seenMu.Lock()
+								seenOK[peer.id] = true
+								seenMu.Unlock()
+								lossTrack.add(true)
+								return
+							}
+							seenMu.Lock()
+							reached := seenOK[peer.id]
+							seenMu.Unlock()
+							if reached {
+								lossTrack.add(false)
+							}
+						}(p)
 					}
+					wg.Wait()
 					select {
 					case <-stopCh:
 						return

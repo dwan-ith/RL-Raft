@@ -58,7 +58,7 @@ doing nothing when the numbers say nothing is needed.
 ## Requirements
 
 - Linux, or WSL2/Ubuntu on Windows (the harness is developed on WSL2)
-- Go ≥ 1.22 (CI uses Ubuntu's setup-go action; developed here with Go 1.27)
+- Go ≥ 1.27 (matches `raftbench/go.mod`; CI reads `go-version-file: raftbench/go.mod`)
 - No Docker, no root, no `tc`, no netns
 
 WSL2 note: the proxy and the nodes are ordinary processes; they bind
@@ -231,9 +231,9 @@ The controller then recomputes both timeouts and applies them in place:
 
 ```
 election  = clamp(rtt_p95 * el-headroom * (1 + instability * backoff),
-                  timeout-min, timeout-max)
+                  max(timeout-min, 3 * lease), timeout-max)
 heartbeat = clamp(rtt_p95 * hb-headroom * (1 + instability * backoff),
-                  max(lease, 75ms), timeout-max,  el / 3)
+                  max(lease, 50ms), min(timeout-max, el / 3))
 ```
 
 The defaults (`hb-headroom` 2.5, `el-headroom` 6.0, `backoff` 0.25,
@@ -299,8 +299,8 @@ all nodes (including `hashicorp/raft` PreVote probes on the prior leader's
 term), while `candidates_after_kill` and `split_votes_after_kill` in current
 builds filter strictly to real elections on `term > leader_term_at_kill`.
 The multi-seed table above was captured before the `instability`-backoff and
-PreVote-metric fixes; single-seed post-fix runs are verified in CI and should be
-re-swept across ≥10 seeds for updated multi-seed numbers.
+PreVote-metric fixes; CI runs the LAN smoke test on the current binary, and the
+multi-seed table should be re-swept across ≥10 seeds for updated numbers.
 
 Read this honestly:
 

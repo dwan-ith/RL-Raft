@@ -112,3 +112,60 @@ func TestShouldReloadDeadband(t *testing.T) {
 		t.Fatal("expected zero heartbeat to skip reload")
 	}
 }
+
+func TestTimeoutControllerRLNoThrashAndLeaseFloor(t *testing.T) {
+	// Bias chooses arm 0 (very_short: 150-230ms) when recent_split=0,
+	// and arm 4 (very_long: 1450-2100ms) when recent_split=1.
+	p := &rlPolicy{
+		w0: [][]float64{{0, 0, 0, 0, 1}},
+		b0: []float64{0},
+		w2: [][]float64{{1}},
+		b2: []float64{0},
+		w4: [][]float64{{-1}, {0}, {0}, {0}, {1}},
+		b4: []float64{0.5, 0, 0, 0, 0},
+	}
+	cfg := controllerConfig{
+		lease:             300 * time.Millisecond,
+		heartbeatHeadroom: 2.5,
+		electionHeadroom:  6.0,
+		backoff:           0.25,
+		timeoutMin:        150 * time.Millisecond,
+		timeoutMax:        4 * time.Second,
+	}
+	ctrl := newTimeoutController(cfg, 1, p)
+	rng := rand.New(rand.NewSource(7))
+	now := time.Now()
+
+	hb1, el1, usedRL, err := ctrl.compute(50*time.Millisecond, 0, 1, now, rng)
+	if err != nil || !usedRL {
+		t.Fatalf("compute err=%v usedRL=%v", err, usedRL)
+	}
+	// Arm 0 is 150-230ms, so lease=300ms must raise el to 3*lease=900ms.
+	if el1 != 900*time.Millisecond || hb1 != 300*time.Millisecond {
+		t.Fatalf("lease floor violated: hb=%s el=%s, want (300ms, 900ms)", hb1, el1)
+	}
+	// Same arm on the next tick must not re-sample / thrash.
+	hb2, el2, _, err := ctrl.compute(50*time.Millisecond, 0, 1, now.Add(250*time.Millisecond), rng)
+	if err != nil {
+		t.Fatalf("second compute err=%v", err)
+	}
+	if hb2 != hb1 || el2 != el1 {
+		t.Fatalf("same arm re-sampled: (%s, %s) != (%s, %s)", hb2, el2, hb1, el1)
+	}
+	// Term bump flips recent_split=1 -> switches to arm 4 (1450-2100ms).
+	_, el3, _, err := ctrl.compute(50*time.Millisecond, 0, 2, now.Add(500*time.Millisecond), rng)
+	if err != nil {
+		t.Fatalf("third compute err=%v", err)
+	}
+	if el3 < 1450*time.Millisecond || el3 > 2100*time.Millisecond {
+		t.Fatalf("arm 4 timeout out of bounds: %s", el3)
+	}
+	// Next tick stays on arm 4 and reuses el3 exactly.
+	_, el4, _, err := ctrl.compute(50*time.Millisecond, 0, 2, now.Add(750*time.Millisecond), rng)
+	if err != nil {
+		t.Fatalf("fourth compute err=%v", err)
+	}
+	if el4 != el3 {
+		t.Fatalf("same arm 4 re-sampled: %s != %s", el4, el3)
+	}
+}

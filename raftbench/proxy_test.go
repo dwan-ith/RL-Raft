@@ -100,3 +100,56 @@ func TestProxyPartitionDropsConnections(t *testing.T) {
 		t.Fatalf("expected partitioned proxy to close connection, got n=%d err=%v", n, rerr)
 	}
 }
+
+func TestProxyLossAndDelayRaceFree(t *testing.T) {
+	echoLn := startEchoServer(t)
+	defer echoLn.Close()
+
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("proxy listen: %v", err)
+	}
+	go serveProxy(proxyLn, echoLn.Addr().String(), 2*time.Millisecond, 2*time.Millisecond, 0.35, false, 99)
+	defer proxyLn.Close()
+
+	var wg sync.WaitGroup
+	var dropped, succeeded int64
+	var mu sync.Mutex
+	payload := []byte("lossy-raftbench-payload")
+	for i := 0; i < 30; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			conn, err := net.DialTimeout("tcp", proxyLn.Addr().String(), 2*time.Second)
+			if err != nil {
+				mu.Lock()
+				dropped++
+				mu.Unlock()
+				return
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+			if _, err := conn.Write(payload); err != nil {
+				mu.Lock()
+				dropped++
+				mu.Unlock()
+				return
+			}
+			if tc, ok := conn.(*net.TCPConn); ok {
+				_ = tc.CloseWrite()
+			}
+			got, err := io.ReadAll(conn)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil || !bytes.Equal(got, payload) {
+				dropped++
+			} else {
+				succeeded++
+			}
+		}()
+	}
+	wg.Wait()
+	if dropped == 0 || succeeded == 0 {
+		t.Fatalf("expected mix of dropped and succeeded with loss=0.35, got dropped=%d succeeded=%d", dropped, succeeded)
+	}
+}

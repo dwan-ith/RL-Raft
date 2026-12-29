@@ -149,6 +149,9 @@ func runExperiment(args []string) {
 	if *nodes < 1 {
 		logFatalf("-nodes must be >= 1, got %d", *nodes)
 	}
+	if *heartbeat <= 0 || *election <= 0 || *lease <= 0 {
+		logFatalf("-heartbeat, -election, and -lease must be positive")
+	}
 	if *preset == "partition" && *nodes < 3 {
 		logFatalf("-preset partition requires at least 3 nodes for a majority side, got %d", *nodes)
 	}
@@ -384,10 +387,26 @@ func runExperiment(args []string) {
 		if d := time.Until(waitUntil); d > 0 {
 			time.Sleep(d)
 		}
-		killTarget := nodeProcs[leaderIdx]
-		killedID = killTarget.id
+		// Pick the most recent Leader observed before killMs in case leadership
+		// changed between initial election and killLeaderAt.
 		killMs = time.Since(start).Milliseconds()
+		targetIdx := leaderIdx
 		mu.Lock()
+		for _, ev := range events {
+			if ev.recvMs <= killMs && ev.State == "Leader" {
+				for j, np := range nodeProcs {
+					if np.id == ev.Node {
+						targetIdx = j
+						if ev.Term > killTerm {
+							killTerm = ev.Term
+						}
+						break
+					}
+				}
+			}
+		}
+		killTarget := nodeProcs[targetIdx]
+		killedID = killTarget.id
 		for _, ev := range events {
 			if ev.Node == killedID && ev.Term > killTerm {
 				killTerm = ev.Term
