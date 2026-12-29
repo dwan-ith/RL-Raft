@@ -244,11 +244,49 @@ func runDemo(args []string) {
 	// Keep running briefly to surface spurious elections under steady state.
 	logf("observing steady state for %s", *runDuration)
 	time.Sleep(*runDuration)
+	leaderState := nodesOut[leader].fsm.snapshotMap()
+	diverged := false
 	for i, n := range nodesOut {
 		logf("final node-%d state=%s term=%d commit=%d applied=%d", i, n.rft.State(), n.rft.CurrentTerm(), n.rft.CommitIndex(), n.rft.AppliedIndex())
+		if i != leader {
+			got := n.fsm.snapshotMap()
+			if !mapsEqual(leaderState, got) {
+				logf("STATE DIVERGENCE on node-%d: got %d keys, want %d keys", i, len(got), len(leaderState))
+				diverged = true
+			}
+		}
 	}
+	if diverged {
+		for _, n := range nodesOut {
+			_ = n.rft.Shutdown()
+		}
+		os.Exit(1)
+	}
+	logf("state machine verified identical across all %d nodes (%d keys)", *nodes, len(leaderState))
 
 	for _, n := range nodesOut {
 		_ = n.rft.Shutdown()
 	}
+}
+
+func (f *kvFSM) snapshotMap() map[string]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cp := make(map[string]string, len(f.m))
+	for k, v := range f.m {
+		cp[k] = v
+	}
+	return cp
+}
+
+func mapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
 }

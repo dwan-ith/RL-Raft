@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -43,13 +44,22 @@ func answerPing(conn net.Conn) {
 
 // probeRTT measures one round trip to the peer's ping listener.
 func probeRTT(target string, timeout time.Duration) (time.Duration, error) {
+	return probeRTTContext(context.Background(), target, timeout)
+}
+
+func probeRTTContext(ctx context.Context, target string, timeout time.Duration) (time.Duration, error) {
 	start := time.Now()
-	conn, err := net.DialTimeout("tcp", target, timeout)
+	d := net.Dialer{Timeout: timeout}
+	conn, err := d.DialContext(ctx, "tcp", target)
 	if err != nil {
 		return 0, err
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(timeout))
+	deadline := time.Now().Add(timeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = conn.SetDeadline(deadline)
 	if _, err := conn.Write([]byte("PING")); err != nil {
 		return 0, err
 	}

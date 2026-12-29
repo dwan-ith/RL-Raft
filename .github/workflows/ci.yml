@@ -9,9 +9,9 @@ jobs:
   build-and-smoke:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: raftbench/go.mod
           cache-dependency-path: raftbench/go.sum
@@ -29,7 +29,7 @@ jobs:
       - name: Test (race detector)
         run: |
           cd raftbench
-          go test -race ./...
+          go test -race -count=1 ./...
 
       - name: Build
         run: |
@@ -41,6 +41,17 @@ jobs:
           cd raftbench
           timeout 45 ./raftbench run --nodes 5 --preset lan \
             --duration 3s --kill-leader-at 2s --adaptive=true \
-            --heartbeat 100ms --election 300ms --lease 30ms \
+            --heartbeat 150ms --election 150ms --lease 30ms \
             --seed 1 --out /tmp/rlraft-smoke/lan.json
           grep -q '"success": true' /tmp/rlraft-smoke/lan.json
+          grep -q '"split_brain_terms": 0' /tmp/rlraft-smoke/lan.json
+
+      - name: "Smoke: Dynamic regime shift (LAN -> WAN -> LAN)"
+        run: |
+          cd raftbench
+          timeout 45 ./raftbench run --nodes 5 --preset shift \
+            --duration 5s --kill-leader-at 4s --adaptive=true \
+            --heartbeat 300ms --election 300ms --lease 300ms \
+            --seed 1 --out /tmp/rlraft-smoke/shift.json
+          grep -q '"success": true' /tmp/rlraft-smoke/shift.json
+          grep -q '"split_brain_terms": 0' /tmp/rlraft-smoke/shift.json

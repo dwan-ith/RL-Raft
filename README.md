@@ -1,399 +1,240 @@
-# RL-Raft
+# RL-Raft (`raftbench`)
 
-RL-Raft is a Raft consensus system with an **online adaptive
-election-timeout controller**. It uses
-[`hashicorp/raft`](https://github.com/hashicorp/raft) — a Raft
-implementation — over TCP, with separate OS processes per node, and tunes
-how nodes time out and elect leaders under real network delay and packet loss.
-It does not touch Raft safety: majority votes, one vote per term, and log
-freshness are unchanged library code.
-
-
-## Methodology
-
-Default Raft timeouts are written with a datacenter in mind: a 100 ms
-heartbeat and a 150–300 ms election timeout work fine when round-trip time is
-microseconds. Point the same defaults at a WAN (80–150 ms RTT, 1–3% packet
-loss) and the leader cannot get heartbeat acknowledgements back in time; it
-steps down, an election starts, the new leader steps down for the same reason,
-and the cluster flaps indefinitely. Small delays turn into election storms.
-
-The other half of the problem is that the correct timeout depends on the
-network you're actually on, which changes between environments and between
-links inside one environment. A fixed "let's just set heartbeat to 1 second" is
-too slow for a LAN (failover takes seconds) and still wrong for a lossy path
-(RTT alone doesn't account for a retransmission taking 2 s).
-
-RL-Raft therefore measures the network **at runtime** and adjusts the two
-knobs hashicorp/raft exposes for it — `HeartbeatTimeout` and
-`ElectionTimeout` — without restarting any node, with a safety bias toward
-doing nothing when the numbers say nothing is needed.
+`raftbench` is a real-Raft consensus harness built on
+[`hashicorp/raft`](https://github.com/hashicorp/raft) v1.8.0 over TCP, running
+separate OS processes per node behind user-space WAN impairment proxies. It
+evaluates how online RTT-driven timeout adaptation behaves against naive and
+tuned static timeouts across LAN, WAN, high-loss, partitioned, and dynamically
+shifting networks — without weakening Raft safety.
 
 > **Why no LLM-prior / Python simulator on `main`?**
-> Earlier `v0.1` explored LLM-prior MAPPO in a custom Python simulator (preserved
-> on the `archive/python-mappo` tag). Calling external LLM APIs on a Raft
-> election path breaks fault tolerance and latency constraints, and a simulator
-> hides real TCP/lease failure modes. `v1.0` pivots to real `hashicorp/raft`
-> with a deterministic RTT-p95 adaptive controller; `rl.go` remains solely as an
-> optional, zero-dependency `-policy` loader for evaluating exported
-> `mappo_timeout_policy` JSON artifacts offline with no LLM calls.
+> Earlier `v0.1` explored LLM-prior MAPPO in a custom Python simulator
+> (preserved on the `archive/python-mappo` tag). Putting external LLM API calls
+> on a consensus election path breaks fault tolerance and latency constraints,
+> and a simulator hides real TCP, PreVote, and leader-lease failure modes.
+> `v1.0` uses real `hashicorp/raft` with a deterministic RTT-p95 controller.
+> `rl.go` remains solely as an optional, zero-dependency `-policy` loader to
+> benchmark exported `mappo_timeout_policy` JSON artifacts offline (see the
+> empirical comparison below).
 
-## What it does
+## What `hashicorp/raft` Actually Tunes
 
-- **Real Raft**: real TCP transport, real separate OS processes, real
-  state-machine replication — no simulator, no in-memory event queue.
-- **Adaptive timeouts**: a per-node controller measures RTT to every peer on a
-  dedicated echo service, then retunes `HeartbeatTimeout` and
-  `ElectionTimeout` at runtime via hashicorp/raft's
-  [`ReloadConfig`](https://pkg.go.dev/github.com/hashicorp/raft#Raft.ReloadConfig).
-  No restarts, no lost RTT context, no config push from a control plane.
-- **Network impairment**: a user-space TCP proxy (`raftbench proxy`)
-  interposes on every path and injects configurable one-way delay, jitter, and
-  loss, or drops everything for a partition. No root, `tc`, or netns required.
-- **Crash testing**: kill the leader mid-run and measure time-to-leader,
-  split votes, and term progression.
-- **Observable**: every experiment writes a one-line-per-node JSON event
-  stream (from `node`) and a JSON summary (from `run`).
+`hashicorp/raft` v1.8.0 names its timer knobs differently from some Raft
+tutorials (verified directly against `config.go`, `raft.go`, and
+`replication.go`):
+
+- **`HeartbeatTimeout`** is the **follower election-trigger timeout**,
+  randomized uniformly over `[HeartbeatTimeout, 2 × HeartbeatTimeout)`.
+  Leaders actually transmit heartbeats every
+  `randomTimeout(HeartbeatTimeout / 10)` (i.e. `[0.1×, 0.2×)` of `HeartbeatTimeout`).
+- **`ElectionTimeout`** is the **candidate campaign timeout**, randomized over
+  `[ElectionTimeout, 2 × ElectionTimeout)`.
+- **`ValidateConfig` invariant:**
+  `5 ms ≤ LeaderLeaseTimeout ≤ HeartbeatTimeout ≤ ElectionTimeout`.
+- **`LeaderLeaseTimeout` is fixed at startup** — it is *not* exposed in
+  `ReloadableConfig`. If a node starts with a 30 ms lease for LAN and the link
+  later shifts to 150 ms RTT WAN, no adaptive change to `HeartbeatTimeout` or
+  `ElectionTimeout` can keep a leader from stepping down.
+- **`ReloadConfig` asymmetry:** `hashicorp/raft` only signals
+  `followerNotifyCh` immediately when `HeartbeatTimeout` *decreases*; when it
+  *increases*, followers finish their current timer before picking up the new
+  value.
+- **PreVote:** `preElectSelf()` enters `State() == Candidate` without
+  incrementing `CurrentTerm()`; only `electSelf()` increments `CurrentTerm()`
+  by 1. Post-kill split-vote metrics filter strictly to `term > leader_term_at_kill`
+  so PreVote probes are not mislabeled as split votes.
+
+## Controller Design
+
+Each node runs a lightweight TCP echo responder on `-probe-bind` and pings all
+peers concurrently (1.5 s timeout, every 150 ms) through the *same* impairment
+proxies that carry Raft traffic. RTT samples fill a 64-entry sliding window;
+losses fill a 64-entry sliding window once a peer has answered at least once
+(preventing startup `EOF`s and permanently unreachable minority nodes from
+biasing loss).
+
+Every 250 ms the controller computes:
+
+```text
+hb_floor  = max(timeout-min, lease)
+multiplier = 1 + instability * backoff
+
+HeartbeatTimeout = clamp(rtt_p95 * hb-headroom * multiplier, hb_floor, timeout-max)
+ElectionTimeout  = clamp(rtt_p95 * el-headroom * multiplier, HeartbeatTimeout, timeout-max)
+```
+
+Defaults (`hb-headroom=5.0`, `el-headroom=6.0`, `backoff=0.25`,
+`timeout-min=150ms`, `timeout-max=4s`):
+
+- At **LAN** (~4 ms RTT, `lease=30ms`): `HeartbeatTimeout = 150 ms` (leader
+  sends every 15–30 ms), `ElectionTimeout = 150 ms`.
+- At **WAN** (~140 ms RTT, `lease=300ms`): `HeartbeatTimeout = 700 ms` (leader
+  sends every 70–140 ms, avoiding overlapping heartbeat storms),
+  `ElectionTimeout = 840 ms`.
+- At **degraded** (~300 ms RTT, `lease=300ms`): `HeartbeatTimeout = 1500 ms`,
+  `ElectionTimeout = 1800 ms`.
+- **`instability`** ignores initial bootstrap (`term <= 2`), increments on
+  subsequent term advances (capped at `2.0`), holds across at least one
+  election window (`lastEl`), then decays by `0.15` per calm tick.
+- Updates smaller than 10% skip `ReloadConfig`.
+- Optional **`-policy`** mode loads a `mappo_timeout_policy` JSON artifact,
+  maps the greedy arm timeout directly to `HeartbeatTimeout` (and
+  `ElectionTimeout = HeartbeatTimeout`), caches the sampled timeout per arm to
+  prevent reload thrashing, and only sets `recent_split=1` after two
+  post-bootstrap term advances within 4 s.
+
+## Measured Results (10 Seeds per Scenario, Post-Fix)
+
+WSL2 (Ubuntu 24.04), Go `1.27.3`, `hashicorp/raft` v1.8.0, 5 nodes (7 for the
+7-node row), leader `SIGKILL`ed after at least 1 s post-election so bootstrap
+`LogConfiguration` replicates before crash. Reproduce with:
+
+```bash
+./scripts/sweep.sh 10 /tmp/rlraft-sweep
+```
+
+| Scenario | Success | Safety (split-brain) | Election (ms) | Failover (ms)* | Split-vote terms | Max term | HB range (ms) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| LAN (adaptive, `lease=30ms`) | 10/10 | 0 | 275 ± 46 | 305 ± 56 | 0.20 | 3.1 | 150–150 |
+| WAN (static 100/300 ms, `lease=100ms`) | 8/10 | 0 | 425 ± 63 | 568 ± 339 | 2.70 | 7.8 | static |
+| WAN (static 300/300 ms, `lease=300ms`) | 10/10 | 0 | 678 ± 87 | 1068 ± 313 | 0.70 | 3.4 | static |
+| WAN (static 1000/1000 ms, `lease=300ms`) | 10/10 | 0 | 1837 ± 325 | 2341 ± 656 | 0.30 | 3.1 | static |
+| WAN (adaptive, `lease=300ms`) | 10/10 | 0 | 681 ± 88 | 1997 ± 576 | 0.40 | 3.2 | 560–1141 |
+| Degraded 3% loss (adaptive) | 10/10 | 0 | 930 ± 106 | 4681 ± 1796 | 0.70 | 3.6 | 979–2032 |
+| Partition (adaptive) | 10/10 | 0 | 753 ± 122 | 2370 ± 1223 | 0.30 | 3.3 | 442–1281 |
+| Shift LAN→WAN→LAN (adaptive) | 10/10 | 0 | 489 ± 104 | 1940 ± 351 | 0.50 | 3.2 | 300–1112 |
+| WAN 7-node (adaptive) | 10/10 | 0 | 753 ± 86 | 1860 ± 439 | 0.60 | 3.2 | 498–1102 |
+| WAN (legacy MAPPO `-policy`)† | 10/10 | 0 | 686 ± 110 | 3888 ± 717 | 0.10 | 3.0 | 326–2094 |
+
+\* Mean ± SD across runs that elected a replacement leader within 10 s (excludes
+the 2 failed `static 100/300 ms` runs).
+† Evaluated locally using the archived 50-node simulator-trained
+`llm_mappo_ep5000_n50.json` artifact (Go forward pass verified against Python
+to `< 1e-9`).
+
+### Honest Takeaways
+
+- **Safety held everywhere:** `split_brain_terms == 0` across all 100 runs.
+- **Naive tight defaults collapse:** `static 100/300 ms` failed to recover in
+  2/10 WAN runs and averaged 2.70 split-vote terms (max term 7.8).
+- **Hand-tuned static still wins stationary failover speed:** `static 300/300 ms`
+  beat `adaptive` on stationary WAN failover (`1068 ms` vs `1997 ms`) because
+  `adaptive` uses a conservative `5 × rtt_p95` headroom (`560–1141 ms`), trading
+  failover speed for fewer split-vote terms (`0.40` vs `0.70`) and zero manual
+  per-environment guessing.
+- **Conservative defaults are slower:** `static 1000/1000 ms` recovered 10/10
+  once the leader had 1 s to replicate bootstrap config, at `1837 ms` election /
+  `2341 ms` failover (still slower than `adaptive` on WAN, and 6–8× slower than
+  `adaptive` on LAN).
+- **Dynamic regime shifts work without restarts:** in `shift` (`LAN → WAN → LAN`),
+  `adaptive` scaled `HeartbeatTimeout` up to `1112 ms` under WAN, survived a
+  mid-WAN `SIGKILL` (`10/10`), and scaled **10/10** surviving clusters back down
+  to `300 ms` when the link healed.
+- **Offline simulator-trained RL did not beat a simple control rule:** the
+  legacy MAPPO actor produced the fewest split votes (`0.10`) but was nearly
+  **2× slower** to fail over than RTT-p95 adaptive (`3888 ms` vs `1997 ms`) and
+  **3.6× slower** than `static 300/300 ms`, because it jumps to the `very_long`
+  arm (`1450–2100 ms`) whenever loss rises after a crash.
 
 ## Requirements
 
-- Linux, or WSL2/Ubuntu on Windows (the harness is developed on WSL2)
-- Go ≥ 1.27 (matches `raftbench/go.mod`; CI reads `go-version-file: raftbench/go.mod`)
+- Linux, or WSL2/Ubuntu on Windows
+- Go ≥ 1.27 (matches `raftbench/go.mod`; CI uses `go-version-file: raftbench/go.mod`)
 - No Docker, no root, no `tc`, no netns
 
-WSL2 note: the proxy and the nodes are ordinary processes; they bind
-127.0.0.1 ports and talk to each other through the proxies. If you have
-`tc`/CAP_NET_ADMIN and prefer real kernel impairment, swap the proxy for
-`tc qdisc ... netem` — everything else still works, since nodes just dial
-whatever `-advertise` tells them to.
-
-## Quick start
-
-Build:
+## Quick Start
 
 ```bash
 cd raftbench
 go build -o raftbench .
-```
 
-Sanity check an in-process cluster (same process, loopback; fast, no proxies):
+# In-process 5-node cluster (applies 20 KV commands & verifies identical FSM state)
+./raftbench demo --nodes 5 --duration 2s --commands 20
 
-```bash
-./raftbench demo --nodes 5 --duration 8s --commands 20
-```
+# Multi-process WAN experiment with SIGKILL failover
+./raftbench run --nodes 5 --preset wan --duration 3s \
+  --kill-leader-at 2s --adaptive=true \
+  --heartbeat 300ms --election 300ms --lease 300ms \
+  --seed 42 --out /tmp/wan.json
 
-Run a full experiment as **separate OS processes**: 5-node WAN with the
-adaptive controller on, kill the leader after 4 s, print a JSON summary:
-
-```bash
-./raftbench run --nodes 5 --preset wan --duration 5s \
+# Dynamic LAN -> WAN -> LAN shift with live proxy reconfiguration
+./raftbench run --nodes 5 --preset shift --duration 5s \
   --kill-leader-at 4s --adaptive=true \
-  --out ../runs/raftbench/wan/seed42.json --seed 42
+  --heartbeat 300ms --election 300ms --lease 300ms --seed 1
 ```
 
-Print just the summary of an in-flight experiment without `-out`; the tail of
-stdout will contain `SUMMARY { ... }`.
+Presets: `lan` (1 ms, 0% loss), `wan` (40–80 ms, 15 ms jitter, 1% loss),
+`degraded` (80–150 ms, 40 ms jitter, 3% loss), `partition` (`wan` + isolated
+highest-ID minority node), `shift` (`lan` → `wan` → `lan` live via proxy
+`-control-stdin`).
 
-Presets (see `run.go` for exact numbers):
+## CLI Summary
 
-| Preset | Node profile | Use it to |
-| :--- | :--- | :--- |
-| `lan` | ~1 ms delay, 0.5 ms jitter, 0% loss | verify fast elections and failover |
-| `wan` | 40–80 ms delay + 15 ms jitter + 1% loss | demonstrate adaptive vs. tight static timeouts |
-| `degraded` | 80–150 ms delay + 40 ms jitter + 3% loss | harsher WAN |
-| `partition` | `wan` + one isolated minority node | verify majority-only elections, minority starves |
+Global: `raftbench <demo|node|proxy|run> --help`
 
-## What an experiment actually does
+- **`demo`**: `-nodes`, `-base-port`, `-duration`, `-commands`, `-v`
+- **`run`**: `-nodes`, `-preset`, `-duration`, `-kill-leader-at`, `-seed`,
+  `-real-base`, `-proxy-base`, `-probe-real-base`, `-probe-proxy-base`, `-out`,
+  `-v`, `-heartbeat` (default `300ms`), `-election` (default `300ms`),
+  `-lease` (default `300ms`), `-adaptive` (default `true`), `-policy`
+- **`node`**: `-id`, `-bind`, `-advertise`, `-servers`, `-bootstrap`,
+  `-duration`, `-v`, `-heartbeat` (default `1s`), `-election` (default `1s`),
+  `-lease` (default `300ms`), `-adaptive`, `-policy`, `-probe-bind`, `-probes`,
+  `-hb-headroom` (default `5.0`), `-el-headroom` (default `6.0`),
+  `-backoff` (default `0.25`), `-timeout-min` (default `150ms`),
+  `-timeout-max` (default `4s`)
+- **`proxy`**: `-listen`, `-target`, `-delay`, `-jitter`, `-loss`,
+  `-partition`, `-control-stdin`, `-seed`
 
-The `run` subcommand, step by step:
+Note: `run` prints `SUMMARY { ... }` JSON (including `split_brain_terms`,
+`candidates_after_kill`, `split_votes_after_kill`, `reloads`, `min_hb_ms`,
+`max_hb_ms`, `final_hb_ms`, and `success`) and exits `0` when the summary is
+written; callers should assert `"success": true` (as CI does).
 
-1. Generates a per-node impairment profile from `-seed`: a delay, jitter, and
-   loss for each proxy (and an identical profile for the ping proxies).
-2. Starts one proxy per node on `proxy-base+i` (default 7410), forwarding to
-   the node's real transport port (`real-base+i`, default 8310). The proxy
-   adds its configured delay per chunk, occasionally drops a chunk (which the
-   candidate sees as a failed RPC, i.e. a connection reset / timeout), or
-   drops everything for a partitioned node.
-3. Starts one *identical* ping proxy per node on `probe-proxy-base+i`
-   (default 7460) forwarding to the node's ping listener, so RTT measurements
-   travel through exactly the same impairment as Raft traffic. Measuring on
-   the un-impaired path would trivially lie to the controller.
-4. Starts each node as a separate OS process, with ports
-   `real-base..real-base+N-1` for Raft and `probe-real-base..` for ping.
-   Node-0 bootstraps the cluster; the rest just wait as followers.
-5. Polls every 5 ms until a node reaches `Leader`; that is `election_ms`.
-6. If `-kill-leader-at` is set, sleeps until then, sends SIGKILL to the
-   leader, and polls until a new node reaches `Leader`; that delta is
-   `failover_ms`.
-7. Continues observing for `-duration` and then prints `SUMMARY { ... }` with
-   per-node final state, max term, candidate counts, and split votes.
+## Known Limitations
 
-`node` subcommand, standalone:
+- **Per-destination proxy model:** one proxy sits in front of each node's
+  listener rather than per `(src, dst)` link pair, so impairment is applied per
+  destination node and per TCP read chunk (not kernel `tc netem` packet loss).
+  If one node were given much higher delay than all peers, its outbound probes
+  would reflect peer delays rather than its own inbound delay.
+- **Fixed `LeaderLeaseTimeout`:** upstream `hashicorp/raft` does not allow
+  reloading `LeaderLeaseTimeout` at runtime, so `-lease` must still exceed the
+  worst-case RTT expected during a run.
+- **In-memory Raft log store:** this benchmarks election, lease, and failover
+  behavior, not disk `fsync` durability.
+- **Separate `State()` / `CurrentTerm()` reads:** `node` polls both every 2 ms
+  rather than subscribing via `RegisterObserver`, so transient state/term lag is
+  possible on fast transitions.
 
-```bash
-./raftbench node -id node-0 -bind 127.0.0.1:8310 -advertise 127.0.0.1:7410 \
-  -servers "node-0=127.0.0.1:7410,node-1=127.0.0.1:7411,node-2=127.0.0.1:7412" \
-  -probe-bind 127.0.0.1:9510 \
-  -probes "node-0=127.0.0.1:7460,node-1=127.0.0.1:7461,node-2=127.0.0.1:7462" \
-  -adaptive=true -bootstrap
-```
-
-The node binary logs JSON lines prefixed with `EVENT ` whenever its `State()`
-or term changes — that is what the orchestrator's scanner consumes:
-
-```json
-EVENT {"t_ms":0,"node":"node-0","state":"Follower","term":1}
-EVENT {"t_ms":241,"node":"node-0","state":"Candidate","term":2}
-```
-
-## CLI reference
-
-Global: `raftbench <subcommand> --help` — no subcommand prints usage and exits
-with code 2.
-
-### `demo` — in-process sanity cluster
-
-| Flag | Default | Meaning |
-| :--- | :--- | :--- |
-| `-nodes` | 5 | cluster size |
-| `-base-port` | 7100 | first TCP port |
-| `-duration` | 12s | observation window after leader election |
-| `-commands` | 25 | client commands to apply through the leader |
-| `-v` | false | print Raft internals |
-
-### `run` — orchestrated multi-process experiment
-
-| Flag | Default | Meaning |
-| :--- | :--- | :--- |
-| `-nodes` | 5 | cluster size |
-| `-preset` | `wan` | `lan\|wan\|degraded\|partition` |
-| `-duration` | 15s | observation window |
-| `-kill-leader-at` | 0 (off) | SIGKILL the leader this long after start |
-| `-seed` | 7 | random seed for per-node impairment profiles |
-| `-real-base` | 8310 | first real transport port |
-| `-proxy-base` | 7410 | first proxy port |
-| `-probe-real-base` | 9510 | first real ping port |
-| `-probe-proxy-base` | 7460 | first ping proxy port |
-| `-out` | "" | write JSON summary here (stdout always has it too) |
-| `-v` | false | print node/proxy logs to stderr |
-| `-heartbeat` | 300ms | startup heartbeat timeout (overridden at runtime if `-adaptive`) |
-| `-election` | 900ms | startup election timeout (overridden at runtime if `-adaptive`) |
-| `-lease` | 300ms | leader lease; must be ≤ heartbeat at startup |
-| `-adaptive` | true | enable the online controller |
-| `-policy` | "" | optional path to a `mappo_timeout_policy` JSON actor artifact (requires `-adaptive=true`) |
-
-### `node` — one standalone node
-
-| Flag | Default | Meaning |
-| :--- | :--- | :--- |
-| `-id` | (required) | server ID, e.g. `node-0` |
-| `-bind` | (required) | real transport listen address |
-| `-advertise` | "" | address peers use; normally the proxy in front of this node |
-| `-servers` | (required) | `id=addr` list, identical on every node |
-| `-bootstrap` | false | bootstrap the cluster from this node (node-0 only) |
-| `-duration` | 0 (until signal) | exit after this long |
-| `-v` | false | print Raft internals |
-| `-heartbeat` | 1s | heartbeat timeout (overrides library default) |
-| `-election` | 3s | election timeout (overrides library default) |
-| `-lease` | 300ms | leader lease (must be ≤ heartbeat at startup) |
-| `-adaptive` | true | enable the controller |
-| `-policy` | "" | optional path to a `mappo_timeout_policy` JSON actor artifact (requires `-adaptive=true`) |
-| `-probe-bind` | derived (`bind+100`) | this node's ping listener |
-| `-probes` | "" | `id=addr` ping list; required for adaptation |
-| `-hb-headroom` | 2.5 | `heartbeat = rtt_p95 × hb-headroom` |
-| `-el-headroom` | 6.0 | `election = rtt_p95 × el-headroom` |
-| `-backoff` | 0.25 | timeout multiplier inflation per instability unit |
-| `-timeout-min` | 150ms | floor for any adapted timeout |
-| `-timeout-max` | 4s | ceiling for any adapted timeout |
-
-### `proxy` — one impairment proxy
-
-| Flag | Default | Meaning |
-| :--- | :--- | :--- |
-| `-listen` | (required) | listen address |
-| `-target` | (required) | upstream address to forward to |
-| `-delay` | 0 | base one-way delay per chunk |
-| `-jitter` | 0 | uniform extra delay, ±jitter |
-| `-loss` | 0 | probability of dropping an RPC (reset) |
-| `-partition` | false | drop every connection (hard partition) |
-| `-seed` | 1 | proxy RNG seed (the orchestrator uses `seed+i`) |
-
-## How the controller works
-
-Every node starts a tiny TCP echo service on its probe port (default
-`probe-bind`). Each node pings every peer through the *same* proxy that
-carries its Raft traffic, every 150 ms. The samples land in a 64-slot
-sliding window; per window the node takes the **p95** RTT. p95 (not p50 or
-mean) deliberately reacts to lossy stretches without being dominated by one
-sporadic retransmission.
-
-The controller then recomputes both timeouts and applies them in place:
-
-```
-election  = clamp(rtt_p95 * el-headroom * (1 + instability * backoff),
-                  max(timeout-min, 3 * lease), timeout-max)
-heartbeat = clamp(rtt_p95 * hb-headroom * (1 + instability * backoff),
-                  max(lease, 50ms), min(timeout-max, el / 3))
-```
-
-The defaults (`hb-headroom` 2.5, `el-headroom` 6.0, `backoff` 0.25,
-`timeout-min` 150 ms, `timeout-max` 4 s) mean, for example, that a 150 ms
-RTT gives roughly a 400 ms heartbeat and a 900 ms election timeout while the
-cluster is calm, inflating toward ~2 s / ~3.5 s when terms are advancing
-rapidly, and shrinking back down once everything settles.
-
-`instability` is a simple exponential-ish term-change counter: +0.5 and ×1.5
-per term bump (capped at 2.0), decayed by 50% plus 0.2 per tick otherwise.
-It exists to back the controller off hardest exactly when campaigns are
-recurring — the storm case it is designed to prevent.
-
-Changes smaller than 10% are skipped to avoid pointless `ReloadConfig` churn,
-and everything flows through the library's reload path so the leader never
-restarts and nodes keep the RTT context they already learned — no two-phase
-commit of configurations between users and the Raft core.
-
-## Leader lease
-
-hashicorp/raft enforces that the leader keeps contacting a quorum within
-`LeaderLeaseTimeout`, or it steps down spontaneously. This is the feature
-that prevents split-brain from a network-ished partition, but it means a
-leader can only lead if it can actually reach followers faster than the
-lease. Two hard rules the library enforces, and that this harness obeys:
-
-1. `LeaderLeaseTimeout ≤ HeartbeatTimeout` — else the node refuses to start.
-2. If the leader loses contact for a full lease, it steps down.
-
-Consequences:
-
-- The lease must exceed your actual RTT, not your hoped-for datacenter RTT.
-  The default is 300 ms, which covers a ~150 ms RTT WAN; for LAN experiments
-  use `-lease 30ms`.
-- Do not shrink the lease below the real RTT: the leader will elect itself
-  and immediately step down (you will see `failed to contact quorum of
-  nodes, stepping down` in the logs, and elections will never settle).
-- The adaptive controller only rewrites `HeartbeatTimeout` and
-  `ElectionTimeout` (the two fields `ReloadableConfig` permits) — the lease
-  is fixed at process start, so set it once, conservatively; the controller
-  then retunes heartbeat around it.
-
-## Measured behavior on this machine
-
-WSL2 (Ubuntu 24.04), Go 1.27, 5 nodes, leader SIGKILLed ~2 s in, `-duration`
-4 s, 10 seeds per setting. These are ordinary runs on an ordinary laptop —
-no dedicated network, no privileges — not a lab result:
-
-| Preset | Success | Election (ms) | Failover (ms) | Candidates | Max term |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| LAN | 5/5 | 521 ± 75 | 643 ± 79 | 6 ± 0 | 3 ± 0 |
-| WAN | 10/10 | 725 ± 89 | 851 ± 111 | 7.5 ± 0.5 | 3 ± 0 |
-| Degraded (3% loss) | 10/10 | 940 ± 130 | 1941 ± 646 | 8.4 ± 1.4 | 3.2 ± 0.4 |
-| Partition | 10/10 | 738 ± 109 | 1358 ± 592 | 7.2 ± 2.1 | 3.4 ± 0.7 |
-| WAN 7 nodes | 3/3 | 695 ± 91 | 1502 ± 745 | 13.7 ± 3.2 | 3.7 ± 0.6 |
-| Static WAN 100/300 ms | 8/10 | 409 ± 50* | 713 ± 194* | 31.3 ± 22.9 | 9.4 ± 4.7 |
-
-\* Computed across the 8/10 runs that elected a replacement leader after kill
-(two static runs never recovered within the 10 s timeout).
-
-Note: `total_candidates` counts raw `State() == Candidate` transitions across
-all nodes (including `hashicorp/raft` PreVote probes on the prior leader's
-term), while `candidates_after_kill` and `split_votes_after_kill` in current
-builds filter strictly to real elections on `term > leader_term_at_kill`.
-The multi-seed table above was captured before the `instability`-backoff and
-PreVote-metric fixes; CI runs the LAN smoke test on the current binary, and the
-multi-seed table should be re-swept across ≥10 seeds for updated numbers.
-
-Read this honestly:
-
-- The adaptive controller is stable across every preset tested — it never
-  produced an unelectable state in 30+ 5-node runs.
-- Static 100/300 ms on this WAN both collapses outright (2/10 never recover)
-  and storms (term 9 on average) when it does work.
-- A WAN-tuned **static** configuration (e.g. heartbeat 300 ms / election
-  900 ms) is roughly comparable to the adaptive controller on this workload;
-  the value of adaptation here is not magic, it is that it gets you to a sane
-  WAN configuration automatically and keeps it there when conditions change,
-  instead of requiring an operator to guess per environment.
-- WAN failovers and campaign counts are dominated by raft's own randomized
-  timeout jitter, which is unseeded — identical `-seed` values still differ
-  run-to-run. Treat single numbers with suspicion; use batches of seeds.
-- Degraded and partition runs occasionally show a long-tailed failover driven
-  by split votes, not by timeout misconfiguration.
-
-## Repository layout
+## Repository Layout
 
 ```text
-raftbench/        Go module: the real Raft harness
-  main.go         CLI dispatch: demo | node | proxy | run
-  demo.go         in-process cluster, command application, snapshot/restore
-  run.go          orchestrated experiment: proxies, nodes, metrics, JSON out
-  node.go         one Raft node: flags, ping listener, adaptive controller
-  probe.go        TCP echo service + sliding-window RTT/loss trackers
-  proxy.go        user-space TCP impairment proxy (per-connection RNG)
-  rl.go           optional zero-dep MAPPO actor JSON loader (-policy)
-  *_test.go       unit & race tests for controller, probe, proxy, RL, metrics
-.github/workflows/ CI: fmt, vet, test -race, build, smoke run
-CHANGELOG.md      release history
-LICENSE           MIT
+raftbench/          Go module (hashicorp/raft v1.8.0 harness)
+  main.go           CLI dispatch: demo | node | proxy | run
+  demo.go           in-process cluster + FSM convergence check
+  run.go            orchestrator: proxies, shift control, safety/failover metrics
+  node.go           Raft process, concurrent RTT/loss probes, adaptive controller
+  probe.go          TCP echo responder + sliding-window RTT/loss trackers
+  proxy.go          TCP impairment proxy with atomic live profile swap
+  rl.go             optional zero-dep mappo_timeout_policy loader (-policy)
+  *_test.go         unit and -race tests
+scripts/sweep.sh    reproducible multi-seed benchmark sweep
+.github/workflows/  CI: fmt, vet, test -race, build, LAN & shift smoke runs
+CHANGELOG.md        release history
+LICENSE             MIT
 ```
 
 ## Developing
 
 ```bash
 cd raftbench
-go build -o raftbench .   # build
-go vet ./...              # static analysis
-gofmt -w .                # format
-go test -race ./...       # unit & race-detector tests
+gofmt -l .
+go vet ./...
+go mod verify
+go test -race -count=1 ./...
+go build -o raftbench .
 ```
-
-CI (`.github/workflows/ci.yml`) matches `go-version-file: raftbench/go.mod`,
-checks `gofmt`, runs `go vet` and `go test -race`, builds `raftbench`, and runs
-a 45-second LAN kill-the-leader smoke case, failing unless the run ends in
-`"success": true`.
-
-Adding a preset is a matter of appending to the switch in `run.go` (delay,
-jitter, loss, optional partition assignment); nothing else needs to change.
-
-## Troubleshooting
-
-- **`no leader elected within 10s` with `-preset wan -heartbeat 100ms`**:
-  that is the control group — static 100/300 ms on ~150 ms RTT WAN cannot
-  hold leadership. Re-run with the defaults (`-adaptive=true`) or
-  `-heartbeat 300ms -election 900ms`.
-- **`address already in use` on start**: ports 7410–7419 / 8310–8319 /
-  9510 are taken by an earlier run. Kill leftovers or move the bases with
-  `-real-base`, `-proxy-base`, `-probe-real-base`, `-probe-proxy-base`.
-- **Leader elects then immediately steps down** (`failed to contact quorum
-  of nodes, stepping down`): `-lease` is too small for the RTT; raise it
-  (and heartbeat must stay ≥ lease).
-- **Few/no events from nodes**: run with `-v` on `node` or `run`; `node` only
-  logs state changes while the cluster is actually progressing.
-- **`unknown subcommand`**: use one of `demo`, `node`, `proxy`, `run`.
-
-## Limitations and scope
-
-- Impairment is user-space, byte-stream oriented: it models WAN delay, jitter,
-  and loss as dropped chunks (seen by peers as failed RPCs/timeouts), not
-  kernel-level packet loss or ECN/ICMP behavior. For kernel-accurate
-  impairment on real Linux, use `tc netem` and point nodes at each other
-  directly.
-- Log store is in-memory by default; this is an election/failover benchmark,
-  not a durability or throughput benchmark. Persistence is *possible* with
-  `raftboltdb` but is deliberately out of scope here.
-- Pre-vote: hashicorp/raft's pre-vote must pass before a node campaigns,
-  which is why isolated nodes cannot disrupt a healthy majority — verify with
-  `-preset partition` and watch `node-4` never become `Candidate`.
-- This is a benchmark harness and a control-plane demo. It is not a
-  substitute for running etcd/Consul in production.
-
-## Roadmap
-
-- 9-node clusters and ≥10 seeds per preset as standard sweep targets
-- A client workload driving real commands (throughput + commit latency under
-  failover), and node rejoin + log resync behavior
-- `tc netem` backend for kernel-level impairment, selected by flag
-- Re-export of the proxy as a reusable listener for chaos testing foreign
-  services (i.e. not just this harness's nodes)
 
 ## License
 

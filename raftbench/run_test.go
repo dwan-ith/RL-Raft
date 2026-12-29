@@ -44,3 +44,24 @@ func TestComputeFailoverMetrics(t *testing.T) {
 		t.Fatalf("stalled failover = %+v, want candidates=2 splitVotes=1", m)
 	}
 }
+
+func TestCountSplitBrainTerms(t *testing.T) {
+	safe := []observedEvent{
+		{raftEvent: raftEvent{Node: "node-0", State: "Leader", Term: 2}, recvMs: 100},
+		{raftEvent: raftEvent{Node: "node-1", State: "Leader", Term: 3}, recvMs: 500},
+		// Repeated Leader event for the same node in the same term is harmless.
+		{raftEvent: raftEvent{Node: "node-1", State: "Leader", Term: 3}, recvMs: 600},
+	}
+	if got := countSplitBrainTerms(safe); got != 0 {
+		t.Fatalf("safe split_brain_terms = %d, want 0", got)
+	}
+
+	unsafe := []observedEvent{
+		{raftEvent: raftEvent{Node: "node-0", State: "Leader", Term: 2}, recvMs: 100},
+		{raftEvent: raftEvent{Node: "node-1", State: "Leader", Term: 2}, recvMs: 150},
+		{raftEvent: raftEvent{Node: "node-2", State: "Leader", Term: 3}, recvMs: 500},
+	}
+	if got := countSplitBrainTerms(unsafe); got != 1 {
+		t.Fatalf("unsafe split_brain_terms = %d, want 1", got)
+	}
+}

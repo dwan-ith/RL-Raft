@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -19,6 +20,18 @@ import (
 	"github.com/hashicorp/raft"
 )
 
+// controllerConfig configures the online timeout controller.
+//
+// Important hashicorp/raft v1.8.0 semantics (verified against source):
+//   - HeartbeatTimeout is the FOLLOWER election-trigger timeout (randomized
+//     over [HeartbeatTimeout, 2*HeartbeatTimeout)); leaders actually send
+//     heartbeats every randomTimeout(HeartbeatTimeout / 10).
+//   - ElectionTimeout is the CANDIDATE campaign timeout (randomized over
+//     [ElectionTimeout, 2*ElectionTimeout)).
+//   - ValidateConfig requires 5ms <= LeaderLeaseTimeout <= HeartbeatTimeout
+//     <= ElectionTimeout.
+//   - LeaderLeaseTimeout is NOT part of ReloadableConfig and remains fixed at
+//     process startup.
 type controllerConfig struct {
 	lease             time.Duration
 	heartbeatHeadroom float64
@@ -29,13 +42,15 @@ type controllerConfig struct {
 }
 
 type timeoutController struct {
-	cfg         controllerConfig
-	lastTerm    uint64
-	termBump    time.Time
-	instability float64
-	rlPolicy    *rlPolicy
-	lastRLArm   int
-	lastRLEl    time.Duration
+	cfg          controllerConfig
+	lastTerm     uint64
+	termBump     time.Time
+	prevTermBump time.Time
+	instability  float64
+	rlPolicy     *rlPolicy
+	lastRLArm    int
+	lastRLEl     time.Duration
+	lastEl       time.Duration
 }
 
 func newTimeoutController(cfg controllerConfig, initialTerm uint64, rl *rlPolicy) *timeoutController {
@@ -44,30 +59,55 @@ func newTimeoutController(cfg controllerConfig, initialTerm uint64, rl *rlPolicy
 		lastTerm:  initialTerm,
 		rlPolicy:  rl,
 		lastRLArm: -1,
+		lastEl:    cfg.timeoutMin,
 	}
 }
 
 func (c *timeoutController) observeTerm(term uint64, now time.Time) {
 	switch {
 	case term > c.lastTerm:
-		c.termBump = now
-		c.instability = c.instability*1.5 + 0.5
-		if c.instability > 2.0 {
-			c.instability = 2.0
+		// Ignore initial bootstrap/first-leader term advances (<= 2) for split
+		// detection and backoff so a healthy startup does not look like a storm.
+		if term > 2 {
+			c.prevTermBump = c.termBump
+			c.termBump = now
+			c.instability = c.instability*1.5 + 0.5
+			if c.instability > 2.0 {
+				c.instability = 2.0
+			}
 		}
 	case term < c.lastTerm:
+		c.prevTermBump = c.termBump
 		c.termBump = now
 	default:
-		c.instability -= c.instability*0.5 + 0.2
-		if c.instability < 0 {
-			c.instability = 0
+		// Hold backoff across at least one election timeout before decaying so
+		// backoff stays active throughout a multi-round WAN election.
+		hold := c.lastEl
+		if hold < c.cfg.timeoutMin {
+			hold = c.cfg.timeoutMin
+		}
+		if c.termBump.IsZero() || now.Sub(c.termBump) >= hold {
+			c.instability -= 0.15
+			if c.instability < 0 {
+				c.instability = 0
+			}
 		}
 	}
 	c.lastTerm = term
 }
 
-// compute calculates updated (heartbeat, election) timeouts given the latest
-// RTT quantile, sliding-window loss rate, current term, and clock time.
+// recentSplit reports whether two post-bootstrap term advances happened within
+// a 4s window (indicating repeated campaigning / split votes).
+func (c *timeoutController) recentSplit(now time.Time) bool {
+	return !c.prevTermBump.IsZero() &&
+		!c.termBump.IsZero() &&
+		now.Sub(c.prevTermBump) < 4*time.Second &&
+		now.Sub(c.termBump) < 4*time.Second
+}
+
+// compute calculates updated (heartbeat, election) timeouts matching
+// hashicorp/raft's HeartbeatTimeout (follower trigger) and ElectionTimeout
+// (candidate campaign timeout) semantics.
 func (c *timeoutController) compute(
 	rtt time.Duration,
 	lossRate float64,
@@ -77,10 +117,18 @@ func (c *timeoutController) compute(
 ) (heartbeat, election time.Duration, usedRL bool, err error) {
 	c.observeTerm(term, now)
 
+	hbFloor := c.cfg.timeoutMin
+	if c.cfg.lease > hbFloor {
+		hbFloor = c.cfg.lease
+	}
+	if hbFloor > c.cfg.timeoutMax {
+		hbFloor = c.cfg.timeoutMax
+	}
+
 	if c.rlPolicy != nil {
 		rttMs := float64(rtt.Microseconds()) / 1000.0
 		recent := 0.0
-		if !c.termBump.IsZero() && now.Sub(c.termBump) < 4*time.Second {
+		if c.recentSplit(now) {
 			recent = 1.0
 		}
 		feats := []float64{
@@ -99,52 +147,23 @@ func (c *timeoutController) compute(
 			c.lastRLArm = arm
 			c.lastRLEl = time.Duration(elMs * float64(time.Millisecond))
 		}
-		el := clampDuration(c.lastRLEl, c.cfg.timeoutMin, c.cfg.timeoutMax)
-		el = enforceLeaseElectionFloor(el, c.cfg.lease, c.cfg.timeoutMax)
-		hb := el / 4
-		hb = enforceHeartbeatBounds(hb, c.cfg.lease, 10*time.Millisecond, c.cfg.timeoutMax, el)
+		// Apply the actor's timeout arm directly to HeartbeatTimeout (the
+		// follower election-trigger timeout in hashicorp/raft) and keep
+		// ElectionTimeout >= HeartbeatTimeout.
+		hb := clampDuration(c.lastRLEl, hbFloor, c.cfg.timeoutMax)
+		el := hb
+		c.lastEl = el
 		return hb, el, true, nil
 	}
 
 	multiplier := 1.0 + c.instability*c.cfg.backoff
-	el := time.Duration(float64(rtt) * c.cfg.electionHeadroom * multiplier)
-	el = clampDuration(el, c.cfg.timeoutMin, c.cfg.timeoutMax)
-	el = enforceLeaseElectionFloor(el, c.cfg.lease, c.cfg.timeoutMax)
-
 	hb := time.Duration(float64(rtt) * c.cfg.heartbeatHeadroom * multiplier)
-	hb = enforceHeartbeatBounds(hb, c.cfg.lease, 50*time.Millisecond, c.cfg.timeoutMax, el)
+	hb = clampDuration(hb, hbFloor, c.cfg.timeoutMax)
+
+	el := time.Duration(float64(rtt) * c.cfg.electionHeadroom * multiplier)
+	el = clampDuration(el, hb, c.cfg.timeoutMax)
+	c.lastEl = el
 	return hb, el, false, nil
-}
-
-func enforceLeaseElectionFloor(el, lease, timeoutMax time.Duration) time.Duration {
-	if lease > 0 {
-		minEl := 3 * lease
-		if minEl > timeoutMax {
-			minEl = timeoutMax
-		}
-		if el < minEl {
-			return minEl
-		}
-	}
-	return el
-}
-
-func enforceHeartbeatBounds(hb, lease, baseFloor, timeoutMax, el time.Duration) time.Duration {
-	hbMin := baseFloor
-	if lease > hbMin {
-		hbMin = lease
-	}
-	if hb < hbMin {
-		hb = hbMin
-	}
-	if hb > timeoutMax {
-		hb = timeoutMax
-	}
-	maxHb := el / 3
-	if maxHb > 0 && hb > maxHb {
-		hb = maxHb
-	}
-	return hb
 }
 
 func shouldReload(curHb, curEl, newHb, newEl time.Duration) bool {
@@ -167,15 +186,15 @@ func runNode(args []string) {
 	bootstrap := fs.Bool("bootstrap", false, "bootstrap the cluster from this node")
 	duration := fs.Duration("duration", 0, "exit after this long (0 = until signal)")
 	verbose := fs.Bool("v", false, "print raft debug logs")
-	heartbeat := fs.Duration("heartbeat", 1*time.Second, "raft heartbeat timeout")
-	election := fs.Duration("election", 3*time.Second, "raft election timeout")
-	lease := fs.Duration("lease", 300*time.Millisecond, "leader lease (must be ≤ heartbeat at startup; set ~30ms for LAN)")
+	heartbeat := fs.Duration("heartbeat", 1*time.Second, "follower election-trigger timeout (leaders heartbeat at ~1/10 of this)")
+	election := fs.Duration("election", 1*time.Second, "candidate campaign timeout (must be >= heartbeat)")
+	lease := fs.Duration("lease", 300*time.Millisecond, "leader lease (fixed at startup; must be <= heartbeat)")
 	adaptive := fs.Bool("adaptive", true, "enable the online adaptive timeout controller")
-	policyPath := fs.String("policy", "", "optional path to a MAPPO actor JSON artifact (requires -adaptive=true)")
+	policyPath := fs.String("policy", "", "optional path to a mappo_timeout_policy JSON artifact (requires -adaptive=true)")
 	probeBind := fs.String("probe-bind", "", "this node's ping listener address")
 	probes := fs.String("probes", "", `comma-separated id=addr ping list, e.g. "node-0=127.0.0.1:9510,node-1=127.0.0.1:9511"`)
-	heartbeatHeadroom := fs.Float64("hb-headroom", 2.5, "heartbeat timeout = rtt_p95 * hb-headroom")
-	electionHeadroom := fs.Float64("el-headroom", 6.0, "election timeout = rtt_p95 * el-headroom")
+	heartbeatHeadroom := fs.Float64("hb-headroom", 5.0, "follower HeartbeatTimeout = rtt_p95 * hb-headroom (leader sends every ~hb/10)")
+	electionHeadroom := fs.Float64("el-headroom", 6.0, "candidate ElectionTimeout = rtt_p95 * el-headroom (>= heartbeat)")
 	backoff := fs.Float64("backoff", 0.25, "extra multiplicative inflation per instability unit")
 	timeoutMin := fs.Duration("timeout-min", 150*time.Millisecond, "minimum adapted timeout")
 	timeoutMax := fs.Duration("timeout-max", 4*time.Second, "maximum adapted timeout")
@@ -189,8 +208,8 @@ func runNode(args []string) {
 		fmt.Fprintln(os.Stderr, "node requires positive -heartbeat, -election, and -lease durations")
 		os.Exit(2)
 	}
-	if *timeoutMin <= 0 || *timeoutMax < *timeoutMin {
-		fmt.Fprintln(os.Stderr, "node requires 0 < -timeout-min <= -timeout-max")
+	if *timeoutMin < 5*time.Millisecond || *timeoutMax < *timeoutMin {
+		fmt.Fprintln(os.Stderr, "node requires 5ms <= -timeout-min <= -timeout-max")
 		os.Exit(2)
 	}
 	if *heartbeatHeadroom <= 0 || *electionHeadroom <= 0 || *backoff < 0 {
@@ -257,6 +276,9 @@ func runNode(args []string) {
 		conf.LeaderLeaseTimeout = *heartbeat
 		log.Printf("clamping leader lease %s down to heartbeat %s", *lease, *heartbeat)
 	}
+	if conf.ElectionTimeout < conf.HeartbeatTimeout {
+		conf.ElectionTimeout = conf.HeartbeatTimeout
+	}
 	conf.CommitTimeout = 20 * time.Millisecond
 	if *verbose {
 		conf.Logger = hclog.New(&hclog.LoggerOptions{Name: *id, Level: hclog.Info, Output: os.Stderr})
@@ -272,9 +294,20 @@ func runNode(args []string) {
 		log.Printf("flags: verbose=%v adaptive=%v policy=%q bootstrap=%v bind=%s advertise=%s", *verbose, *adaptive, *policyPath, *bootstrap, *bind, *advertise)
 	}
 
-	stopCh := make(chan struct{})
-	var pingLn net.Listener
+	ctx, cancel := context.WithCancel(context.Background())
+	var outMu sync.Mutex
+	writeLine := func(prefix string, payload any) {
+		b, merr := json.Marshal(payload)
+		if merr != nil {
+			return
+		}
+		outMu.Lock()
+		fmt.Printf("%s %s\n", prefix, b)
+		_ = os.Stdout.Sync()
+		outMu.Unlock()
+	}
 
+	var pingLn net.Listener
 	if *adaptive {
 		peers := parseServers(*probes)
 		selfProbe := *probeBind
@@ -311,13 +344,16 @@ func runNode(args []string) {
 						wg.Add(1)
 						go func(peer peerAddr) {
 							defer wg.Done()
-							d, qerr := probeRTT(peer.addr, 1500*time.Millisecond)
+							d, qerr := probeRTTContext(ctx, peer.addr, 1500*time.Millisecond)
 							if qerr == nil {
 								tracker.add(d)
 								seenMu.Lock()
 								seenOK[peer.id] = true
 								seenMu.Unlock()
 								lossTrack.add(true)
+								return
+							}
+							if ctx.Err() != nil {
 								return
 							}
 							seenMu.Lock()
@@ -330,7 +366,7 @@ func runNode(args []string) {
 					}
 					wg.Wait()
 					select {
-					case <-stopCh:
+					case <-ctx.Done():
 						return
 					case <-ticker.C:
 					}
@@ -341,9 +377,18 @@ func runNode(args []string) {
 				rng := rand.New(rand.NewSource(time.Now().UnixNano() + int64(os.Getpid())))
 				ticker := time.NewTicker(250 * time.Millisecond)
 				defer ticker.Stop()
+				type reloadEvent struct {
+					Node  string  `json:"node"`
+					RTTMs float64 `json:"rtt_p95_ms"`
+					Loss  float64 `json:"loss"`
+					HbMs  int64   `json:"hb_ms"`
+					ElMs  int64   `json:"el_ms"`
+					Inst  float64 `json:"instability"`
+					RL    bool    `json:"rl"`
+				}
 				for {
 					select {
-					case <-stopCh:
+					case <-ctx.Done():
 						return
 					case <-ticker.C:
 					}
@@ -369,6 +414,15 @@ func runNode(args []string) {
 						log.Printf("controller: reload failed: %v", rerr)
 						continue
 					}
+					writeLine("RELOAD", reloadEvent{
+						Node:  *id,
+						RTTMs: float64(rtt.Microseconds()) / 1000.0,
+						Loss:  lossR,
+						HbMs:  newHb.Milliseconds(),
+						ElMs:  newEl.Milliseconds(),
+						Inst:  ctrl.instability,
+						RL:    usedRL,
+					})
 					if usedRL {
 						log.Printf("rl: rtt_p95=%s loss=%.2f heartbeat=%s election=%s", rtt, lossR, newHb, newEl)
 					} else {
@@ -414,10 +468,12 @@ func runNode(args []string) {
 		s := rft.State()
 		t := rft.CurrentTerm()
 		if !emitted || s != lastState || t != lastTerm {
-			ev := stateEvent{T: time.Since(start).Milliseconds(), Node: *id, State: s.String(), Term: t}
-			b, _ := json.Marshal(ev)
-			fmt.Printf("EVENT %s\n", b)
-			_ = os.Stdout.Sync()
+			writeLine("EVENT", stateEvent{
+				T:     time.Since(start).Milliseconds(),
+				Node:  *id,
+				State: s.String(),
+				Term:  t,
+			})
 			lastState, lastTerm = s, t
 			emitted = true
 		}
@@ -429,7 +485,7 @@ func runNode(args []string) {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-stopCh:
+			case <-ctx.Done():
 				return
 			case <-ticker.C:
 				emit()
@@ -454,7 +510,7 @@ func runNode(args []string) {
 		<-sig
 	}
 
-	close(stopCh)
+	cancel()
 	if pingLn != nil {
 		_ = pingLn.Close()
 	}

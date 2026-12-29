@@ -24,6 +24,16 @@ type raftEvent struct {
 	Term  uint64 `json:"term"`
 }
 
+type reloadMetric struct {
+	Node  string  `json:"node"`
+	RTTMs float64 `json:"rtt_p95_ms"`
+	Loss  float64 `json:"loss"`
+	HbMs  int64   `json:"hb_ms"`
+	ElMs  int64   `json:"el_ms"`
+	Inst  float64 `json:"instability"`
+	RL    bool    `json:"rl"`
+}
+
 // observedEvent pairs a node event with the orchestrator's receive timestamp
 // so cross-process comparisons do not suffer from per-process startup skew.
 type observedEvent struct {
@@ -40,11 +50,10 @@ type failoverMetrics struct {
 // from hashicorp/raft's PreVote transitions and counts actual split-vote /
 // failed-election terms.
 //
-// In hashicorp/raft, a node entering PreVote reports State() == Candidate
-// while its CurrentTerm() is still equal to the old leader's term (killTerm).
-// Only nodes that pass PreVote and start a real election advance to
-// term > killTerm. Counting only (node, term) pairs with term > killTerm avoids
-// mislabeling PreVote probes as split votes.
+// In hashicorp/raft (raft.go:297-357, 1999-2085), preElectSelf() does not
+// increment CurrentTerm(), while electSelf() increments CurrentTerm() by 1
+// before broadcasting RequestVote. Counting only (node, term) pairs with
+// term > killTerm avoids mislabeling PreVote probes as split votes.
 func computeFailoverMetrics(events []observedEvent, killMs int64, killTerm uint64, killedNode string) failoverMetrics {
 	candNodesByTerm := map[uint64]map[string]bool{}
 	leaderInTerm := map[uint64]bool{}
@@ -82,14 +91,67 @@ func computeFailoverMetrics(events []observedEvent, killMs int64, killTerm uint6
 	}
 }
 
-func startProxyProc(binary string, args []string) (*exec.Cmd, error) {
+// countSplitBrainTerms verifies Raft's Election Safety property across all
+// observed events: at most one node may become Leader in any given term.
+func countSplitBrainTerms(events []observedEvent) int {
+	leadersByTerm := map[uint64]map[string]bool{}
+	for _, ev := range events {
+		if ev.State != "Leader" {
+			continue
+		}
+		if leadersByTerm[ev.Term] == nil {
+			leadersByTerm[ev.Term] = map[string]bool{}
+		}
+		leadersByTerm[ev.Term][ev.Node] = true
+	}
+	bad := 0
+	for _, nodes := range leadersByTerm {
+		if len(nodes) > 1 {
+			bad++
+		}
+	}
+	return bad
+}
+
+type proxyHandle struct {
+	mu    sync.Mutex
+	cmd   *exec.Cmd
+	stdin io.WriteCloser
+}
+
+func (p *proxyHandle) setProfile(delay, jitter time.Duration, loss float64, partition bool) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stdin == nil {
+		return fmt.Errorf("proxy stdin closed")
+	}
+	_, err := fmt.Fprintf(p.stdin, "delay=%s jitter=%s loss=%.4f partition=%t\n", delay, jitter, loss, partition)
+	return err
+}
+
+func (p *proxyHandle) closeStdin() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.stdin != nil {
+		_ = p.stdin.Close()
+		p.stdin = nil
+	}
+}
+
+func startProxyProc(binary string, args []string) (*proxyHandle, error) {
 	cmd := exec.Command(binary, args...)
 	cmd.Stderr = os.Stderr
-	stdout, err := cmd.StdoutPipe()
+	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
 	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
 		return nil, err
 	}
 
@@ -112,16 +174,18 @@ func startProxyProc(binary string, args []string) (*exec.Cmd, error) {
 	select {
 	case ok := <-ready:
 		if !ok {
+			_ = stdin.Close()
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
 			return nil, fmt.Errorf("proxy exited before listening")
 		}
 	case <-time.After(3 * time.Second):
+		_ = stdin.Close()
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return nil, fmt.Errorf("proxy did not become ready within 3s")
 	}
-	return cmd, nil
+	return &proxyHandle{cmd: cmd, stdin: stdin}, nil
 }
 
 // runExperiment orchestrates a real multi-process Raft cluster behind
@@ -129,7 +193,7 @@ func startProxyProc(binary string, args []string) (*exec.Cmd, error) {
 func runExperiment(args []string) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	nodes := fs.Int("nodes", 5, "cluster size")
-	preset := fs.String("preset", "wan", "lan|wan|degraded|partition")
+	preset := fs.String("preset", "wan", "lan|wan|degraded|partition|shift")
 	duration := fs.Duration("duration", 15*time.Second, "observation window")
 	killLeaderAt := fs.Duration("kill-leader-at", 0, "SIGKILL the leader at this time (0 disables)")
 	seed := fs.Int64("seed", 7, "random seed")
@@ -139,11 +203,11 @@ func runExperiment(args []string) {
 	probeProxyBase := fs.Int("probe-proxy-base", 7460, "first ping proxy port")
 	out := fs.String("out", "", "write JSON summary here")
 	verbose := fs.Bool("v", false, "print node/proxy logs")
-	heartbeat := fs.Duration("heartbeat", 300*time.Millisecond, "raft heartbeat timeout for all nodes")
-	election := fs.Duration("election", 900*time.Millisecond, "raft election timeout for all nodes")
-	lease := fs.Duration("lease", 300*time.Millisecond, "leader lease for all nodes")
+	heartbeat := fs.Duration("heartbeat", 300*time.Millisecond, "startup follower election-trigger timeout")
+	election := fs.Duration("election", 300*time.Millisecond, "startup candidate campaign timeout (>= heartbeat)")
+	lease := fs.Duration("lease", 300*time.Millisecond, "leader lease (fixed at startup; must be <= heartbeat)")
 	adaptive := fs.Bool("adaptive", true, "enable the online adaptive timeout controller")
-	policyPath := fs.String("policy", "", "optional path to a MAPPO actor JSON artifact (requires -adaptive=true)")
+	policyPath := fs.String("policy", "", "optional path to a mappo_timeout_policy JSON artifact (requires -adaptive=true)")
 	_ = fs.Parse(args)
 
 	if *nodes < 1 {
@@ -169,11 +233,13 @@ func runExperiment(args []string) {
 	jitters := make([]time.Duration, *nodes)
 	losses := make([]float64, *nodes)
 	partitions := make([]bool, *nodes)
+	shiftWanDelays := make([]time.Duration, *nodes)
 	switch *preset {
-	case "lan":
+	case "lan", "shift":
 		for i := range delays {
 			delays[i] = 1 * time.Millisecond
 			jitters[i] = time.Millisecond / 2
+			shiftWanDelays[i] = time.Duration(40+rng.Intn(40)) * time.Millisecond
 		}
 	case "wan":
 		for i := range delays {
@@ -210,12 +276,24 @@ func runExperiment(args []string) {
 	probeList := strings.Join(probeParts, ",")
 
 	procs := []*exec.Cmd{}
+	raftProxies := []*proxyHandle{}
+	pingProxies := []*proxyHandle{}
+	shiftStop := make(chan struct{})
+	var shiftWG sync.WaitGroup
 	cleaned := false
 	cleanup := func() {
 		if cleaned {
 			return
 		}
 		cleaned = true
+		close(shiftStop)
+		shiftWG.Wait()
+		for _, ph := range raftProxies {
+			ph.closeStdin()
+		}
+		for _, ph := range pingProxies {
+			ph.closeStdin()
+		}
 		for _, cmd := range procs {
 			if cmd.Process != nil {
 				_ = cmd.Process.Signal(syscall.SIGTERM)
@@ -245,15 +323,17 @@ func runExperiment(args []string) {
 			"-jitter", jitters[i].String(),
 			"-loss", fmt.Sprintf("%.4f", losses[i]),
 			"-seed", fmt.Sprintf("%d", *seed+int64(i)+1),
+			"-control-stdin",
 		}
 		if partitions[i] {
 			pArgs = append(pArgs, "-partition")
 		}
-		cmd, perr := startProxyProc(binary, pArgs)
+		ph, perr := startProxyProc(binary, pArgs)
 		if perr != nil {
 			failRun("start proxy %d: %v", i, perr)
 		}
-		procs = append(procs, cmd)
+		raftProxies = append(raftProxies, ph)
+		procs = append(procs, ph.cmd)
 	}
 
 	// Start ping proxies with the same impairment as the Raft path.
@@ -268,20 +348,23 @@ func runExperiment(args []string) {
 			"-jitter", jitters[i].String(),
 			"-loss", fmt.Sprintf("%.4f", losses[i]),
 			"-seed", fmt.Sprintf("%d", *seed+1000+int64(i)+1),
+			"-control-stdin",
 		}
 		if partitions[i] {
 			pArgs = append(pArgs, "-partition")
 		}
-		cmd, perr := startProxyProc(binary, pArgs)
+		ph, perr := startProxyProc(binary, pArgs)
 		if perr != nil {
 			failRun("start ping proxy %d: %v", i, perr)
 		}
-		procs = append(procs, cmd)
+		pingProxies = append(pingProxies, ph)
+		procs = append(procs, ph.cmd)
 	}
 
 	// Start nodes as separate OS processes.
 	start := time.Now()
 	events := []observedEvent{}
+	reloads := []reloadMetric{}
 	var mu sync.Mutex
 	type nodeProc struct {
 		cmd *exec.Cmd
@@ -329,27 +412,36 @@ func runExperiment(args []string) {
 			scanner := bufio.NewScanner(r)
 			for scanner.Scan() {
 				line := scanner.Text()
-				if !strings.HasPrefix(line, "EVENT ") {
-					continue
-				}
-				var ev raftEvent
-				if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "EVENT ")), &ev); err != nil {
-					continue
-				}
-				obs := observedEvent{raftEvent: ev, recvMs: time.Since(start).Milliseconds()}
-				mu.Lock()
-				events = append(events, obs)
-				mu.Unlock()
-				if *verbose {
-					fmt.Fprintf(os.Stderr, "[event] %s\n", line)
+				switch {
+				case strings.HasPrefix(line, "EVENT "):
+					var ev raftEvent
+					if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "EVENT ")), &ev); err != nil {
+						continue
+					}
+					obs := observedEvent{raftEvent: ev, recvMs: time.Since(start).Milliseconds()}
+					mu.Lock()
+					events = append(events, obs)
+					mu.Unlock()
+					if *verbose {
+						fmt.Fprintf(os.Stderr, "[event] %s\n", line)
+					}
+				case strings.HasPrefix(line, "RELOAD "):
+					var rm reloadMetric
+					if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "RELOAD ")), &rm); err != nil {
+						continue
+					}
+					mu.Lock()
+					reloads = append(reloads, rm)
+					mu.Unlock()
 				}
 			}
 		}(stdout)
 	}
 
-	// Wait for a leader (deadline 10s).
+	// Wait for initial leader (deadline 10s).
 	leaderIdx := -1
 	electionMs := int64(-1)
+	var leaderElectedAt time.Time
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		mu.Lock()
@@ -359,6 +451,7 @@ func runExperiment(args []string) {
 					if np.id == ev.Node {
 						leaderIdx = j
 						electionMs = ev.recvMs
+						leaderElectedAt = time.Now()
 						break
 					}
 				}
@@ -375,7 +468,51 @@ func runExperiment(args []string) {
 	}
 	fmt.Printf("[%8.3fs] election complete: leader=%s (%dms)\n", time.Since(start).Seconds(), nodeProcs[leaderIdx].id, electionMs)
 
-	// Maybe kill the leader to measure failover.
+	// Optional live regime shift: LAN -> WAN -> LAN without restarting nodes.
+	setAllProfiles := func(label string, ds []time.Duration, jitter time.Duration, loss float64) {
+		fmt.Printf("[%8.3fs] shift -> %s\n", time.Since(start).Seconds(), label)
+		for i := 0; i < *nodes; i++ {
+			if err := raftProxies[i].setProfile(ds[i], jitter, loss, false); err != nil {
+				fmt.Fprintf(os.Stderr, "raft proxy %d profile update failed: %v\n", i, err)
+			}
+			if err := pingProxies[i].setProfile(ds[i], jitter, loss, false); err != nil {
+				fmt.Fprintf(os.Stderr, "ping proxy %d profile update failed: %v\n", i, err)
+			}
+		}
+	}
+	if *preset == "shift" {
+		time.Sleep(2 * time.Second)
+		setAllProfiles("wan (40-80ms delay, 15ms jitter, 1% loss)", shiftWanDelays, 15*time.Millisecond, 0.01)
+		wanHold := 4 * time.Second
+		if *killLeaderAt > 0 {
+			// Hold WAN until killLeaderAt has passed, then heal back to LAN.
+			shiftWG.Add(1)
+			go func() {
+				defer shiftWG.Done()
+				timer := time.NewTimer(wanHold)
+				defer timer.Stop()
+				select {
+				case <-shiftStop:
+					return
+				case <-timer.C:
+				}
+				lanDs := make([]time.Duration, *nodes)
+				for i := range lanDs {
+					lanDs[i] = 1 * time.Millisecond
+				}
+				setAllProfiles("lan (1ms delay, 0.5ms jitter, 0% loss)", lanDs, time.Millisecond/2, 0.0)
+			}()
+		} else {
+			time.Sleep(wanHold)
+			lanDs := make([]time.Duration, *nodes)
+			for i := range lanDs {
+				lanDs[i] = 1 * time.Millisecond
+			}
+			setAllProfiles("lan (1ms delay, 0.5ms jitter, 0% loss)", lanDs, time.Millisecond/2, 0.0)
+		}
+	}
+
+	// Maybe kill the current leader to measure failover.
 	failoverMs := int64(-1)
 	candidatesAfterKill := 0
 	splitVotesAfterKill := 0
@@ -383,8 +520,15 @@ func runExperiment(args []string) {
 	killTerm := uint64(0)
 	killedID := ""
 	if *killLeaderAt > 0 {
-		waitUntil := start.Add(*killLeaderAt)
-		if d := time.Until(waitUntil); d > 0 {
+		// Ensure the initial leader has time to replicate the bootstrap
+		// LogConfiguration entry before SIGKILL; otherwise followers with an
+		// empty peer list (servers=[]) can never hold a replacement election.
+		targetKillTime := start.Add(*killLeaderAt)
+		minPostElect := leaderElectedAt.Add(time.Second)
+		if minPostElect.After(targetKillTime) {
+			targetKillTime = minPostElect
+		}
+		if d := time.Until(targetKillTime); d > 0 {
 			time.Sleep(d)
 		}
 		// Pick the most recent Leader observed before killMs in case leadership
@@ -458,9 +602,22 @@ func runExperiment(args []string) {
 		candidatesAfterKill = fm.candidatesAfterKill
 		splitVotesAfterKill = fm.splitVotesAfterKill
 	}
+	splitBrainTerms := countSplitBrainTerms(events)
+	reloadCount := len(reloads)
+	minHbMs, maxHbMs := int64(0), int64(0)
+	finalHbByNode := map[string]int64{}
+	for i, rm := range reloads {
+		if i == 0 || rm.HbMs < minHbMs {
+			minHbMs = rm.HbMs
+		}
+		if rm.HbMs > maxHbMs {
+			maxHbMs = rm.HbMs
+		}
+		finalHbByNode[rm.Node] = rm.HbMs
+	}
 	mu.Unlock()
 
-	success := leaderIdx >= 0
+	success := leaderIdx >= 0 && splitBrainTerms == 0
 	if *killLeaderAt > 0 {
 		success = success && failoverMs >= 0
 	}
@@ -470,11 +627,19 @@ func runExperiment(args []string) {
 		"seed":                   *seed,
 		"adaptive":               *adaptive,
 		"policy":                 *policyPath,
+		"heartbeat_ms":           heartbeat.Milliseconds(),
+		"election_start_ms":      election.Milliseconds(),
+		"lease_ms":               lease.Milliseconds(),
 		"election_ms":            electionMs,
 		"failover_ms":            failoverMs,
 		"total_candidates":       totalCandidates,
 		"candidates_after_kill":  candidatesAfterKill,
 		"split_votes_after_kill": splitVotesAfterKill,
+		"split_brain_terms":      splitBrainTerms,
+		"reloads":                reloadCount,
+		"min_hb_ms":              minHbMs,
+		"max_hb_ms":              maxHbMs,
+		"final_hb_ms":            finalHbByNode,
 		"max_term":               maxTerm,
 		"final_terms":            finalTerms,
 		"success":                success,
