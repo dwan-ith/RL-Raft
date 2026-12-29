@@ -1,0 +1,482 @@
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"math/rand"
+	"net"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/hashicorp/go-hclog"
+	"github.com/hashicorp/raft"
+)
+
+type controllerConfig struct {
+	lease             time.Duration
+	heartbeatHeadroom float64
+	electionHeadroom  float64
+	backoff           float64
+	timeoutMin        time.Duration
+	timeoutMax        time.Duration
+}
+
+type timeoutController struct {
+	cfg         controllerConfig
+	lastTerm    uint64
+	termBump    time.Time
+	instability float64
+	rlPolicy    *rlPolicy
+}
+
+func newTimeoutController(cfg controllerConfig, initialTerm uint64, rl *rlPolicy) *timeoutController {
+	return &timeoutController{
+		cfg:      cfg,
+		lastTerm: initialTerm,
+		rlPolicy: rl,
+	}
+}
+
+func (c *timeoutController) observeTerm(term uint64, now time.Time) {
+	switch {
+	case term > c.lastTerm:
+		c.termBump = now
+		c.instability = c.instability*1.5 + 0.5
+		if c.instability > 2.0 {
+			c.instability = 2.0
+		}
+	case term < c.lastTerm:
+		c.termBump = now
+	default:
+		c.instability -= c.instability*0.5 + 0.2
+		if c.instability < 0 {
+			c.instability = 0
+		}
+	}
+	c.lastTerm = term
+}
+
+// compute calculates updated (heartbeat, election) timeouts given the latest
+// RTT quantile, sliding-window loss rate, current term, and clock time.
+func (c *timeoutController) compute(
+	rtt time.Duration,
+	lossRate float64,
+	term uint64,
+	now time.Time,
+	rng *rand.Rand,
+) (heartbeat, election time.Duration, usedRL bool, err error) {
+	c.observeTerm(term, now)
+
+	if c.rlPolicy != nil {
+		rttMs := float64(rtt.Microseconds()) / 1000.0
+		recent := 0.0
+		if !c.termBump.IsZero() && now.Sub(c.termBump) < 4*time.Second {
+			recent = 1.0
+		}
+		feats := []float64{
+			1.0,
+			clampF(rttMs/350.0, 0.0, 1.5),
+			clampF(lossRate, 0.0, 1.0),
+			0.0,
+			recent,
+		}
+		elMs, serr := c.rlPolicy.SampleTimeout(feats, rng)
+		if serr != nil {
+			return 0, 0, true, serr
+		}
+		el := time.Duration(elMs * float64(time.Millisecond))
+		el = clampDuration(el, c.cfg.timeoutMin, c.cfg.timeoutMax)
+		el = enforceLeaseElectionFloor(el, c.cfg.lease, c.cfg.timeoutMax)
+		hb := el / 4
+		hb = enforceHeartbeatBounds(hb, c.cfg.lease, 10*time.Millisecond, c.cfg.timeoutMax, el)
+		return hb, el, true, nil
+	}
+
+	multiplier := 1.0 + c.instability*c.cfg.backoff
+	el := time.Duration(float64(rtt) * c.cfg.electionHeadroom * multiplier)
+	el = clampDuration(el, c.cfg.timeoutMin, c.cfg.timeoutMax)
+	el = enforceLeaseElectionFloor(el, c.cfg.lease, c.cfg.timeoutMax)
+
+	hb := time.Duration(float64(rtt) * c.cfg.heartbeatHeadroom * multiplier)
+	hb = enforceHeartbeatBounds(hb, c.cfg.lease, 50*time.Millisecond, c.cfg.timeoutMax, el)
+	return hb, el, false, nil
+}
+
+func enforceLeaseElectionFloor(el, lease, timeoutMax time.Duration) time.Duration {
+	if lease > 0 {
+		minEl := 3 * lease
+		if minEl > timeoutMax {
+			minEl = timeoutMax
+		}
+		if el < minEl {
+			return minEl
+		}
+	}
+	return el
+}
+
+func enforceHeartbeatBounds(hb, lease, baseFloor, timeoutMax, el time.Duration) time.Duration {
+	hbMin := baseFloor
+	if lease > hbMin {
+		hbMin = lease
+	}
+	if hb < hbMin {
+		hb = hbMin
+	}
+	if hb > timeoutMax {
+		hb = timeoutMax
+	}
+	maxHb := el / 3
+	if maxHb > 0 && hb > maxHb {
+		hb = maxHb
+	}
+	return hb
+}
+
+func shouldReload(curHb, curEl, newHb, newEl time.Duration) bool {
+	if newHb <= 0 || newEl <= 0 {
+		return false
+	}
+	return absDuration(curHb-newHb) > newHb/10 || absDuration(curEl-newEl) > newEl/10
+}
+
+// runNode is one Raft server as a separate OS process over real TCP. Peers
+// dial this node's advertised (proxy) address, which forwards to the real
+// transport listener with link impairment. The log store is in-memory; the
+// benchmark is about election behavior, not persistence.
+func runNode(args []string) {
+	fs := flag.NewFlagSet("node", flag.ExitOnError)
+	id := fs.String("id", "", "server id, e.g. node-0")
+	bind := fs.String("bind", "127.0.0.1:0", "real transport listen address")
+	advertise := fs.String("advertise", "", "address peers use (proxy fronting this node)")
+	servers := fs.String("servers", "", `comma-separated id=addr list, e.g. "node-0=127.0.0.1:7410,node-1=127.0.0.1:7411"`)
+	bootstrap := fs.Bool("bootstrap", false, "bootstrap the cluster from this node")
+	duration := fs.Duration("duration", 0, "exit after this long (0 = until signal)")
+	verbose := fs.Bool("v", false, "print raft debug logs")
+	heartbeat := fs.Duration("heartbeat", 1*time.Second, "raft heartbeat timeout")
+	election := fs.Duration("election", 3*time.Second, "raft election timeout")
+	lease := fs.Duration("lease", 300*time.Millisecond, "leader lease (must be ≤ heartbeat at startup; set ~30ms for LAN)")
+	adaptive := fs.Bool("adaptive", true, "enable the online adaptive timeout controller")
+	policyPath := fs.String("policy", "", "optional path to a MAPPO actor JSON artifact (requires -adaptive=true)")
+	probeBind := fs.String("probe-bind", "", "this node's ping listener address")
+	probes := fs.String("probes", "", `comma-separated id=addr ping list, e.g. "node-0=127.0.0.1:9510,node-1=127.0.0.1:9511"`)
+	heartbeatHeadroom := fs.Float64("hb-headroom", 2.5, "heartbeat timeout = rtt_p95 * hb-headroom")
+	electionHeadroom := fs.Float64("el-headroom", 6.0, "election timeout = rtt_p95 * el-headroom")
+	backoff := fs.Float64("backoff", 0.25, "extra multiplicative inflation per instability unit")
+	timeoutMin := fs.Duration("timeout-min", 150*time.Millisecond, "minimum adapted timeout")
+	timeoutMax := fs.Duration("timeout-max", 4*time.Second, "maximum adapted timeout")
+	_ = fs.Parse(args)
+
+	if *id == "" || *servers == "" {
+		fmt.Fprintln(os.Stderr, "node requires -id and -servers")
+		os.Exit(2)
+	}
+	if *heartbeat <= 0 || *election <= 0 || *lease <= 0 {
+		fmt.Fprintln(os.Stderr, "node requires positive -heartbeat, -election, and -lease durations")
+		os.Exit(2)
+	}
+	if *timeoutMin <= 0 || *timeoutMax < *timeoutMin {
+		fmt.Fprintln(os.Stderr, "node requires 0 < -timeout-min <= -timeout-max")
+		os.Exit(2)
+	}
+	if *policyPath != "" && !*adaptive {
+		fmt.Fprintln(os.Stderr, "node: -policy requires -adaptive=true")
+		os.Exit(2)
+	}
+
+	var loadedRL *rlPolicy
+	if *policyPath != "" {
+		var rlErr error
+		loadedRL, rlErr = loadRLPolicy(*policyPath)
+		if rlErr != nil {
+			log.Fatalf("policy: %v", rlErr)
+		}
+	}
+
+	fsm := &kvFSM{m: map[string]string{}}
+
+	_, bindPortStr, err := net.SplitHostPort(*bind)
+	if err != nil {
+		log.Fatalf("bad -bind %q: %v", *bind, err)
+	}
+	var bindPort int
+	if _, err = fmt.Sscan(bindPortStr, &bindPort); err != nil {
+		log.Fatalf("bad -bind port %q: %v", bindPortStr, err)
+	}
+
+	var advertiseNetAddr net.Addr
+	if *advertise != "" {
+		host, portStr, herr := net.SplitHostPort(*advertise)
+		if herr != nil {
+			log.Fatalf("bad -advertise %q: %v", *advertise, herr)
+		}
+		var advertisePort int
+		if _, err = fmt.Sscan(portStr, &advertisePort); err != nil {
+			log.Fatalf("bad -advertise port %q: %v", portStr, err)
+		}
+		ip := net.ParseIP(host)
+		if ip == nil {
+			log.Fatalf("bad -advertise host %q", host)
+		}
+		advertiseNetAddr = &net.TCPAddr{IP: ip, Port: advertisePort}
+	}
+
+	transport, err := raft.NewTCPTransport(*bind, advertiseNetAddr, 3, 500*time.Millisecond, io.Discard)
+	if err != nil {
+		log.Fatalf("transport: %v", err)
+	}
+
+	store := raft.NewInmemStore()
+	snapshots := raft.NewInmemSnapshotStore()
+
+	conf := raft.DefaultConfig()
+	conf.LocalID = raft.ServerID(*id)
+	conf.HeartbeatTimeout = *heartbeat
+	conf.ElectionTimeout = *election
+	if *lease <= *heartbeat {
+		conf.LeaderLeaseTimeout = *lease
+	} else {
+		conf.LeaderLeaseTimeout = *heartbeat
+		log.Printf("clamping leader lease %s down to heartbeat %s", *lease, *heartbeat)
+	}
+	conf.CommitTimeout = 20 * time.Millisecond
+	if *verbose {
+		conf.Logger = hclog.New(&hclog.LoggerOptions{Name: *id, Level: hclog.Info, Output: os.Stderr})
+	} else {
+		conf.Logger = hclog.NewNullLogger()
+	}
+
+	rft, err := raft.NewRaft(conf, fsm, store, store, snapshots, transport)
+	if err != nil {
+		log.Fatalf("new raft: %v", err)
+	}
+	if *verbose {
+		log.Printf("flags: verbose=%v adaptive=%v policy=%q bootstrap=%v bind=%s advertise=%s", *verbose, *adaptive, *policyPath, *bootstrap, *bind, *advertise)
+	}
+
+	stopCh := make(chan struct{})
+	var pingLn net.Listener
+
+	if *adaptive {
+		peers := parseServers(*probes)
+		selfProbe := *probeBind
+		if selfProbe == "" {
+			selfProbe = fmt.Sprintf("127.0.0.1:%d", bindPort+100)
+		}
+		ln, perr := startPingListener(selfProbe)
+		if perr != nil {
+			log.Printf("adaptive controller disabled: %v", perr)
+		} else {
+			pingLn = ln
+			tracker := newRTTTracker(64)
+			lossTrack := newLossTracker(64)
+			ctrl := newTimeoutController(controllerConfig{
+				lease:             conf.LeaderLeaseTimeout,
+				heartbeatHeadroom: *heartbeatHeadroom,
+				electionHeadroom:  *electionHeadroom,
+				backoff:           *backoff,
+				timeoutMin:        *timeoutMin,
+				timeoutMax:        *timeoutMax,
+			}, rft.CurrentTerm(), loadedRL)
+
+			go func() {
+				ticker := time.NewTicker(150 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					for _, p := range peers {
+						if p.id == *id {
+							continue
+						}
+						d, qerr := probeRTT(p.addr, 500*time.Millisecond)
+						if qerr == nil {
+							tracker.add(d)
+							lossTrack.add(true)
+						} else {
+							lossTrack.add(false)
+						}
+					}
+					select {
+					case <-stopCh:
+						return
+					case <-ticker.C:
+					}
+				}
+			}()
+
+			go func() {
+				rng := rand.New(rand.NewSource(time.Now().UnixNano() + int64(os.Getpid())))
+				ticker := time.NewTicker(250 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-stopCh:
+						return
+					case <-ticker.C:
+					}
+					rtt, ok := tracker.quantile(0.95)
+					term := rft.CurrentTerm()
+					if !ok {
+						ctrl.observeTerm(term, time.Now())
+						continue
+					}
+					lossR := lossTrack.lossRate()
+					newHb, newEl, usedRL, cerr := ctrl.compute(rtt, lossR, term, time.Now(), rng)
+					if cerr != nil {
+						log.Printf("controller: compute failed: %v", cerr)
+						continue
+					}
+					current := rft.ReloadableConfig()
+					if !shouldReload(current.HeartbeatTimeout, current.ElectionTimeout, newHb, newEl) {
+						continue
+					}
+					current.HeartbeatTimeout = newHb
+					current.ElectionTimeout = newEl
+					if rerr := rft.ReloadConfig(current); rerr != nil {
+						log.Printf("controller: reload failed: %v", rerr)
+						continue
+					}
+					if usedRL {
+						log.Printf("rl: rtt_p95=%s loss=%.2f heartbeat=%s election=%s", rtt, lossR, newHb, newEl)
+					} else {
+						log.Printf("controller: rtt_p95=%s instability=%.2f heartbeat=%s election=%s", rtt, ctrl.instability, newHb, newEl)
+					}
+				}
+			}()
+		}
+	}
+
+	if *bootstrap {
+		cfg := raft.Configuration{}
+		for _, part := range strings.Split(*servers, ",") {
+			kv := strings.SplitN(part, "=", 2)
+			if len(kv) != 2 {
+				log.Fatalf("bad -servers entry %q (want id=addr)", part)
+			}
+			cfg.Servers = append(cfg.Servers, raft.Server{
+				ID:      raft.ServerID(kv[0]),
+				Address: raft.ServerAddress(kv[1]),
+			})
+		}
+		if *verbose {
+			log.Printf("bootstrapping with %d servers", len(cfg.Servers))
+		}
+		if err := rft.BootstrapCluster(cfg).Error(); err != nil {
+			log.Fatalf("bootstrap: %v", err)
+		}
+	}
+
+	type stateEvent struct {
+		T     int64  `json:"t_ms"`
+		Node  string `json:"node"`
+		State string `json:"state"`
+		Term  uint64 `json:"term"`
+	}
+
+	start := time.Now()
+	lastState := raft.Follower
+	lastTerm := uint64(0)
+	emitted := false
+	emit := func() {
+		s := rft.State()
+		t := rft.CurrentTerm()
+		if !emitted || s != lastState || t != lastTerm {
+			ev := stateEvent{T: time.Since(start).Milliseconds(), Node: *id, State: s.String(), Term: t}
+			b, _ := json.Marshal(ev)
+			fmt.Printf("EVENT %s\n", b)
+			_ = os.Stdout.Sync()
+			lastState, lastTerm = s, t
+			emitted = true
+		}
+	}
+	emit()
+
+	go func() {
+		ticker := time.NewTicker(2 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				emit()
+			}
+		}
+	}()
+
+	sig := make(chan os.Signal, 2)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	if *verbose {
+		log.Printf("node %s up bind=%s advertise=%s", *id, *bind, *advertise)
+	}
+
+	if *duration > 0 {
+		timer := time.NewTimer(*duration)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-sig:
+		}
+	} else {
+		<-sig
+	}
+
+	close(stopCh)
+	if pingLn != nil {
+		_ = pingLn.Close()
+	}
+	_ = rft.Shutdown().Error()
+}
+
+type peerAddr struct {
+	id   string
+	addr string
+}
+
+func clampF(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func clampDuration(v, lo, hi time.Duration) time.Duration {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func parseServers(list string) []peerAddr {
+	var peers []peerAddr
+	for _, part := range strings.Split(list, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		kv := strings.SplitN(part, "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		peers = append(peers, peerAddr{id: kv[0], addr: kv[1]})
+	}
+	return peers
+}
+
+func absDuration(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
+	}
+	return d
+}

@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: raftbench/go.mod
+          cache-dependency-path: raftbench/go.sum
+
+      - name: Format check
+        run: |
+          cd raftbench
+          test -z "$(gofmt -l .)"
+
+      - name: Vet
+        run: |
+          cd raftbench
+          go vet ./...
+
+      - name: Test (race detector)
+        run: |
+          cd raftbench
+          go test -race ./...
+
+      - name: Build
+        run: |
+          cd raftbench
+          go build -o raftbench .
+
+      - name: Smoke: LAN cluster elects and fails over
+        run: |
+          cd raftbench
+          timeout 45 ./raftbench run --nodes 5 --preset lan \
+            --duration 3s --kill-leader-at 2s --adaptive=true \
+            --heartbeat 100ms --election 300ms --lease 30ms \
+            --seed 1 --out /tmp/rlraft-smoke/lan.json
+          grep -q '"success": true' /tmp/rlraft-smoke/lan.json
